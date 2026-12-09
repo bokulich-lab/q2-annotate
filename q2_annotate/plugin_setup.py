@@ -56,7 +56,7 @@ from qiime2.core.type import (
 )
 from qiime2.plugin import Plugin, Citations
 import q2_annotate
-from q2_types.feature_data_mag import MAG
+from q2_types.feature_data_mag import MAG, Contig
 from q2_types.genome_data import NOG, Orthologs, GenomeData, Loci, Genes, Proteins
 from q2_types.kaiju import KaijuDB
 from q2_types.kraken2 import Kraken2Reports, Kraken2Outputs, Kraken2DB, Kraken2DBReport
@@ -149,6 +149,10 @@ T_kraken_in_list, T_kraken_out_rep, T_kraken_out_hits = TypeMap(
             SampleData[Kraken2Reports % Properties("mags")],
             SampleData[Kraken2Outputs % Properties("mags")],
         ),
+        List[FeatureData[Contig]]: (
+            FeatureData[Kraken2Reports % Properties("contigs")],
+            FeatureData[Kraken2Outputs % Properties("contigs")],
+        ),
     }
 )
 
@@ -165,8 +169,11 @@ plugin.pipelines.register_function(
     ],
     input_descriptions={
         "seqs": (
-            "Sequences to be classified. Single-/paired-end reads,"
-            "contigs, or assembled MAGs, can be provided."
+            "Sequences to be classified. Provide a list of one or more "
+            "artifacts containing either reads, per-sample contigs, "
+            "co-assembled contigs, per-sample MAGs, or dereplicated MAGs. "
+            "All artifacts must be of the same type and contig IDs must "
+            "be unique across all co-assembly artifacts."
         ),
         "db": "Kraken 2 database.",
     },
@@ -207,6 +214,10 @@ T_kraken_in, T_kraken_out_rep, T_kraken_out_hits = TypeMap(
         SampleData[MAGs]: (
             SampleData[Kraken2Reports % Properties("mags")],
             SampleData[Kraken2Outputs % Properties("mags")],
+        ),
+        FeatureData[Contig]: (
+            FeatureData[Kraken2Reports % Properties("contigs")],
+            FeatureData[Kraken2Outputs % Properties("contigs")],
         ),
     }
 )
@@ -454,7 +465,10 @@ select_features_description = (
 
 plugin.methods.register_function(
     function=q2_annotate.kraken2.kraken2_to_features,
-    inputs={"reports": SampleData[Kraken2Reports]},
+    inputs={
+        "reports": SampleData[Kraken2Reports]
+        | FeatureData[Kraken2Reports % Properties("contigs")]
+    },
     parameters={"coverage_threshold": Float % Range(0, 100, inclusive_end=True)},
     outputs=[
         ("table", FeatureTable[PresenceAbsence]),
@@ -510,8 +524,10 @@ plugin.methods.register_function(
 plugin.pipelines.register_function(
     function=q2_annotate.kraken2.map_taxonomy_to_contigs,
     inputs={
-        "reports": SampleData[Kraken2Reports % Properties("contigs")],
-        "outputs": SampleData[Kraken2Outputs % Properties("contigs")],
+        "reports": SampleData[Kraken2Reports % Properties("contigs")]
+        | FeatureData[Kraken2Reports % Properties("contigs")],
+        "outputs": SampleData[Kraken2Outputs % Properties("contigs")]
+        | FeatureData[Kraken2Outputs % Properties("contigs")],
     },
     parameters={
         "coverage_threshold": Float % Range(0, 100, inclusive_end=True),
@@ -762,11 +778,12 @@ plugin.methods.register_function(
     ],
 )
 
-T_orthologs_in, P_orthologs_out = TypeMap(
+T_orthologs_in, T_orthologs_out = TypeMap(
     {
-        SampleData[Contigs]: Properties("contigs"),
-        SampleData[MAGs]: Properties("mags"),
-        FeatureData[MAG]: Properties("mags"),
+        SampleData[Contigs]: SampleData[Orthologs % Properties("contigs")],
+        SampleData[MAGs]: SampleData[Orthologs % Properties("mags")],
+        FeatureData[MAG]: SampleData[Orthologs % Properties("mags")],
+        FeatureData[Contig]: GenomeData[Orthologs % Properties("contigs")],
     }
 )
 
@@ -789,9 +806,14 @@ plugin.pipelines.register_function(
             "machines with enough memory."
         ),
         **partition_param_descriptions,
+        "num_partitions": (
+            "Number of partitions for contigs or MAGs. Ignored for coassembled "
+            "contigs (FeatureData[Contig]), which are searched directly without "
+            "partitioning."
+        ),
     },
     outputs=[
-        ("eggnog_hits", SampleData[Orthologs % P_orthologs_out]),
+        ("eggnog_hits", T_orthologs_out),
         ("table", FeatureTable[Frequency]),
         ("loci", GenomeData[Loci]),
     ],
@@ -833,9 +855,14 @@ plugin.pipelines.register_function(
             "machines with enough memory."
         ),
         **partition_param_descriptions,
+        "num_partitions": (
+            "Number of partitions for contigs or MAGs. Ignored for coassembled "
+            "contigs (FeatureData[Contig]), which are searched directly without "
+            "partitioning."
+        ),
     },
     outputs=[
-        ("eggnog_hits", SampleData[Orthologs % P_orthologs_out]),
+        ("eggnog_hits", T_orthologs_out),
         ("table", FeatureTable[Frequency]),
         ("loci", GenomeData[Loci]),
     ],
@@ -870,7 +897,7 @@ plugin.methods.register_function(
         ),
     },
     outputs=[
-        ("eggnog_hits", SampleData[Orthologs % P_orthologs_out]),
+        ("eggnog_hits", T_orthologs_out),
         ("table", FeatureTable[Frequency]),
         ("loci", GenomeData[Loci]),
     ],
@@ -925,7 +952,7 @@ plugin.methods.register_function(
         ),
     },
     outputs=[
-        ("eggnog_hits", SampleData[Orthologs % P_orthologs_out]),
+        ("eggnog_hits", T_orthologs_out),
         ("table", FeatureTable[Frequency]),
         ("loci", GenomeData[Loci]),
     ],
@@ -951,7 +978,7 @@ plugin.methods.register_function(
 
 plugin.methods.register_function(
     function=q2_annotate.eggnog._eggnog_feature_table,
-    inputs={"seed_orthologs": SampleData[Orthologs]},
+    inputs={"seed_orthologs": SampleData[Orthologs] | GenomeData[Orthologs]},
     parameters={},
     input_descriptions={
         "seed_orthologs": ("Sequence data to be turned into an eggnog feature table.")
@@ -964,17 +991,33 @@ plugin.methods.register_function(
 
 I_orthologs, O_eggnog = TypeMap(
     {
-        Orthologs % Properties("contigs", "mags"): NOG % Properties("contigs", "mags"),
-        Orthologs % Properties("contigs"): NOG % Properties("contigs"),
-        Orthologs % Properties("mags"): NOG % Properties("mags"),
-        Orthologs: NOG,
+        SampleData[Orthologs % Properties("contigs", "mags")]: GenomeData[
+            NOG % Properties("contigs", "mags")
+        ],
+        SampleData[Orthologs % Properties("contigs")]: GenomeData[
+            NOG % Properties("contigs")
+        ],
+        SampleData[Orthologs % Properties("mags")]: GenomeData[
+            NOG % Properties("mags")
+        ],
+        SampleData[Orthologs]: GenomeData[NOG],
+        GenomeData[Orthologs % Properties("contigs", "mags")]: GenomeData[
+            NOG % Properties("contigs", "mags")
+        ],
+        GenomeData[Orthologs % Properties("contigs")]: GenomeData[
+            NOG % Properties("contigs")
+        ],
+        GenomeData[Orthologs % Properties("mags")]: GenomeData[
+            NOG % Properties("mags")
+        ],
+        GenomeData[Orthologs]: GenomeData[NOG],
     }
 )
 
 plugin.pipelines.register_function(
     function=q2_annotate.eggnog.map_eggnog,
     inputs={
-        "eggnog_hits": SampleData[I_orthologs],
+        "eggnog_hits": I_orthologs,
         "db": ReferenceDB[Eggnog],
     },
     input_descriptions={
@@ -994,8 +1037,12 @@ plugin.pipelines.register_function(
         ),
         "num_cpus": ("Number of CPUs to utilize. '0' will use all available."),
         **partition_param_descriptions,
+        "num_partitions": (
+            "Number of partitions for sample-level ortholog hits. Genome-level "
+            "hits are annotated directly without partitioning."
+        ),
     },
-    outputs=[("ortholog_annotations", GenomeData[O_eggnog])],
+    outputs=[("ortholog_annotations", O_eggnog)],
     output_descriptions={"ortholog_annotations": "Annotated hits."},
     name="Annotate orthologs against eggNOG database.",
     description="Apply eggnog mapper to annotate seed orthologs.",
@@ -1005,7 +1052,7 @@ plugin.pipelines.register_function(
 plugin.methods.register_function(
     function=q2_annotate.eggnog._eggnog_annotate,
     inputs={
-        "eggnog_hits": SampleData[I_orthologs],
+        "eggnog_hits": I_orthologs,
         "db": ReferenceDB[Eggnog],
     },
     parameters={"db_in_memory": Bool, "num_cpus": Int % Range(0, None)},
@@ -1017,7 +1064,7 @@ plugin.methods.register_function(
         ),
         "num_cpus": ("Number of CPUs to utilize. '0' will use all available."),
     },
-    outputs=[("ortholog_annotations", GenomeData[O_eggnog])],
+    outputs=[("ortholog_annotations", O_eggnog)],
     name="Annotate orthologs against eggNOG database.",
     description="Apply eggnog mapper to annotate seed orthologs.",
     citations=[citations["huerta_cepas_eggnog_2019"]],
@@ -1025,7 +1072,12 @@ plugin.methods.register_function(
 
 plugin.methods.register_function(
     function=q2_annotate.prodigal.predict_genes_prodigal,
-    inputs={"seqs": FeatureData[MAG] | SampleData[MAGs] | SampleData[Contigs]},
+    inputs={
+        "seqs": FeatureData[MAG]
+        | SampleData[MAGs]
+        | SampleData[Contigs]
+        | FeatureData[Contig]
+    },
     input_descriptions={
         "seqs": "MAGs or contigs for which one wishes to predict genes."
     },
@@ -1554,6 +1606,7 @@ KRAKEN2_REPORTS_T = TypeMatch(
         SampleData[Kraken2Reports % Properties("contigs")],
         SampleData[Kraken2Reports % Properties("mags")],
         FeatureData[Kraken2Reports % Properties("mags")],
+        FeatureData[Kraken2Reports % Properties("contigs")],
     ]
 )
 KRAKEN2_OUTPUTS_T = TypeMatch(
@@ -1562,6 +1615,7 @@ KRAKEN2_OUTPUTS_T = TypeMatch(
         SampleData[Kraken2Outputs % Properties("contigs")],
         SampleData[Kraken2Outputs % Properties("mags")],
         FeatureData[Kraken2Outputs % Properties("mags")],
+        FeatureData[Kraken2Outputs % Properties("contigs")],
     ]
 )
 plugin.methods.register_function(
