@@ -6,11 +6,11 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 import subprocess
+from typing import Iterator
 
-from collections import defaultdict
-
-
+import biom
 import pandas as pd
+import scipy.sparse as sp
 
 from q2_types.genome_data import (
     GenomeData,
@@ -107,107 +107,232 @@ def map_eggnog(
     return collated_annotations
 
 
+# number of rows of an annotation table that are read into memory at once -
+# annotation tables can contain millions of rows so they are never read in full
+CHUNK_SIZE = 500_000
+
+
+def _split(values: pd.Series) -> pd.Series:
+    """Splits comma-separated values into separate rows (repeating the index)."""
+    return values.str.split(",").explode()
+
+
+def _extract_kegg_pathways(values: pd.Series) -> pd.Series:
+    """Splits KEGG pathways into separate rows, keeping only the "map" IDs."""
+    # every pathway is listed twice, as "koXXXXX" and as "mapXXXXX"
+    values = _split(values)
+    return values[values.str.startswith("map")]
+
+
 # this dictionary contains all the supported annotation types
 # each value represents a tuple of:
 # 1. original annotation column name (as it appears in the annotation table)
-# 2. lambda function which will process values of that column and expand them
-#   into a new series of values
+# 2. function which will process the entire column (a pd.Series indexed by
+#   query ID) and expand its values into a new series with a single annotation
+#   value per row - the query ID is repeated for every value extracted from it
 extraction_methods = {
-    "cog": ("COG_category", lambda x: pd.Series(list(x))),
-    "kegg_ko": ("KEGG_ko", lambda x: pd.Series([i[3:] for i in x.split(",")])),
-    "kegg_pathway": (
-        "KEGG_Pathway",
-        lambda x: pd.Series([i for i in x.split(",") if i.startswith("map")]),
-    ),
-    "kegg_module": ("KEGG_Module", lambda x: pd.Series(x.split(","))),
-    "kegg_reaction": ("KEGG_Reaction", lambda x: pd.Series(x.split(","))),
-    "brite": ("BRITE", lambda x: pd.Series(x.split(","))),
-    "caz": ("CAZy", lambda x: pd.Series(x.split(","))),
-    "ec": ("EC", lambda x: pd.Series(x.split(","))),
+    # multi-letter categories (e.g., "KT") are split into single letters
+    "cog": ("COG_category", lambda x: x.map(list).explode()),
+    # the "ko:" prefix is removed from every KEGG ortholog
+    "kegg_ko": ("KEGG_ko", lambda x: _split(x).str[3:]),
+    "kegg_pathway": ("KEGG_Pathway", _extract_kegg_pathways),
+    "kegg_module": ("KEGG_Module", _split),
+    "kegg_reaction": ("KEGG_Reaction", _split),
+    "brite": ("BRITE", _split),
+    "caz": ("CAZy", _split),
+    "ec": ("EC", _split),
 }
 
 
 def _filter(data: pd.DataFrame, max_evalue: float, min_score: float) -> pd.DataFrame:
-    data = data[(data["evalue"] <= max_evalue) & (data["score"] >= min_score)]
-    if len(data) == 0:
+    return data[(data["evalue"] <= max_evalue) & (data["score"] >= min_score)]
+
+
+def _read_annotations(
+    fp: str, column: str, max_evalue: float, min_score: float
+) -> Iterator[pd.DataFrame]:
+    """
+    Reads an annotation table in chunks of CHUNK_SIZE rows.
+
+    Only the query IDs (used as the index), e-values, scores and the requested
+    annotation column are read. Every chunk is filtered by e-value and score
+    before it is yielded.
+
+    Args:
+        fp (str): Path to the annotation table.
+        column (str): The annotation column to read.
+        max_evalue (float): Maximum e-value of the hits to keep.
+        min_score (float): Minimum score of the hits to keep.
+
+    Yields:
+        pd.DataFrame: Filtered chunks of the annotation table.
+
+    Raises:
+        ValueError: If no rows were left after filtering the entire table.
+    """
+    # skip the first 4 rows as they contain comments; the name of the first
+    # (query ID) column needs to be known to select it together with the others
+    query_col = pd.read_csv(fp, sep="\t", skiprows=4, nrows=0).columns[0]
+    reader = pd.read_csv(
+        fp,
+        sep="\t",
+        skiprows=4,
+        index_col=query_col,
+        usecols=[query_col, "evalue", "score", column],
+        dtype={query_col: str, column: str},
+        chunksize=CHUNK_SIZE,
+    )
+
+    rows_kept = 0
+    with reader:
+        for chunk in reader:
+            # strip trailing comment rows (footer)
+            chunk = chunk[~chunk.index.str.startswith("##")]
+            chunk = _filter(chunk, max_evalue, min_score)
+            rows_kept += len(chunk)
+            yield chunk
+
+    if rows_kept == 0:
         raise ValueError(
             "E-value/score filtering resulted in an empty table - "
             "please adjust your thresholds and try again."
         )
-    return data
 
 
-def _extract_generic(
-    data: pd.DataFrame, column: str, func: callable
-) -> tuple[dict, pd.Series, pd.DataFrame]:
+def _extract_generic(data: pd.DataFrame, column: str, func: callable) -> pd.DataFrame:
     """
-    Converts annotation data to a feature map and counts of annotation values.
+    Counts annotation values per contig.
 
-    Processes the annotation DataFrame by extracting and expanding annotation
-    values from the specified column, grouping them by contig ID, and counting
-    their occurrences. The function applies a transformation function to expand
-    annotation values and removes empty or dash values.
+    Expands the values of the specified annotation column using the provided
+    function, removes empty or dash values and counts how many times each
+    annotation value was assigned to the genes of every contig. Contig IDs
+    are derived from the query (gene) IDs by removing the gene number.
 
     Args:
-        data (pd.DataFrame): The input annotation DataFrame.
+        data (pd.DataFrame): The input annotation DataFrame, indexed by
+            query ID.
         column (str): The annotation column in the DataFrame to extract.
-        func (callable): The transformation function to apply to expand
-            annotation values into lists.
+        func (callable): The function used to expand the column into a series
+            with a single annotation value per row.
 
     Returns:
-        tuple[dict, pd.Series, pd.DataFrame]: A tuple containing:
-            - dict: Feature map with annotation values as keys and lists of
-              unique contig IDs as values.
-            - pd.Series: Value counts of all annotation values.
-            - pd.DataFrame: Counts of each annotation value per contig.
+        pd.DataFrame: Counts in a long format, i.e., one row per contig and
+            annotation value pair, with "contig_id", "annotation_value" and
+            "count" columns. Pairs with a count of zero are not included.
     """
-    data = data.copy()
-    data["contig_id"] = data.index.astype(str).str.rsplit("_", n=1).str[0]
-
-    def _expand(x):
-        s = func(x)
-        if isinstance(s, pd.Series):
-            return s.tolist()
-        if isinstance(s, (list, tuple, set)):
-            raise NotImplementedError(f"Unexpected return type: {type(s)}")
-        return [s]
-
-    tmp = data[["contig_id", column]].dropna(subset=[column]).copy()
-    tmp["annotation_value"] = tmp[column].map(_expand)
-    tmp = tmp.explode("annotation_value")
+    values = func(data[column].dropna())
 
     # drop empties/dashes and any remaining missing values
-    tmp = tmp[
-        tmp["annotation_value"].notna() & ~tmp["annotation_value"].isin(("", "-"))
+    values = values[values.notna() & ~values.isin(("", "-"))]
+
+    # query IDs have the form <contig ID>_<gene number>
+    contig_ids = values.index.str.rsplit("_", n=1).str[0]
+
+    return (
+        pd.DataFrame({"contig_id": contig_ids, "annotation_value": values.to_numpy()})
+        .value_counts(sort=False)
+        .reset_index()
+    )
+
+
+def _count_annotations(
+    fp: str, column: str, func: callable, max_evalue: float, min_score: float
+) -> pd.DataFrame:
+    """
+    Counts annotation values per contig in a single annotation table.
+
+    The table is processed in chunks (see `_read_annotations`) so that only
+    the counts, and never the entire table, need to be kept in memory.
+
+    Args:
+        fp (str): Path to the annotation table.
+        column (str): The annotation column to extract.
+        func (callable): The function used to expand the column into a series
+            with a single annotation value per row.
+        max_evalue (float): Maximum e-value of the hits to keep.
+        min_score (float): Minimum score of the hits to keep.
+
+    Returns:
+        pd.DataFrame: Counts in a long format (see `_extract_generic`).
+    """
+    counts = [
+        _extract_generic(chunk, column, func)
+        for chunk in _read_annotations(fp, column, max_evalue, min_score)
     ]
+    if len(counts) == 1:
+        return counts[0]
 
-    # count annotations per contig
-    contig_annotation_counts = (
-        tmp.groupby("contig_id")["annotation_value"]
-        .value_counts()
+    # genes from the same contig may end up in two consecutive chunks,
+    # in which case their partial counts need to be added up
+    return (
+        pd.concat(counts, ignore_index=True)
+        .groupby(["contig_id", "annotation_value"], sort=False)["count"]
+        .sum()
+        .reset_index()
+    )
+
+
+def _check_unique_contigs(counts: pd.DataFrame):
+    """Ensures that no contig ID occurs in more than one annotation table."""
+    # contig IDs become sample IDs of the per-contig table, so counts of
+    # different contigs sharing the same ID would get mixed up
+    contig_ids = counts[["genome_id", "contig_id"]].drop_duplicates()["contig_id"]
+    duplicated = contig_ids[contig_ids.duplicated()].unique()
+    if len(duplicated) > 0:
+        raise ValueError(
+            "Contig IDs need to be unique across all the annotation tables. "
+            f"{len(duplicated)} contig ID(s) were found in more than one "
+            f"table, e.g.: {', '.join(sorted(duplicated)[:5])}."
+        )
+
+
+def _get_genome_counts(counts: pd.DataFrame, genome_ids: list) -> pd.DataFrame:
+    """
+    Builds a genome x annotation value table from long-format counts.
+
+    Genomes without any annotation values are kept as rows of zeros. As there
+    are far fewer genomes than contigs, this table is kept as a dense DataFrame.
+    """
+    genome_counts = (
+        counts.groupby(["genome_id", "annotation_value"])["count"]
+        .sum()
         .unstack(fill_value=0)
+        .reindex(genome_ids, fill_value=0)
     )
-
-    # count all the annotation values
-    annotation_counts = tmp["annotation_value"].value_counts()
-
-    # for the feature map, ensure each (annotation_value, contig_id) pair appears once
-    deduplicated = tmp.drop_duplicates(subset=["annotation_value", "contig_id"])
-
-    feature_map = (
-        deduplicated.groupby("annotation_value")["contig_id"].agg(list).to_dict()
-    )
-
-    return feature_map, annotation_counts, contig_annotation_counts
+    genome_counts.index.name = "id"
+    return genome_counts
 
 
-def _merge_maps(maps: list[dict]) -> dict:
-    """Merges a list of feature maps into a single dictionary."""
-    merged = defaultdict(set)
-    for d in maps:
-        for k, v in d.items():
-            merged[k].update(v)
-    return {k: list(v) for k, v in merged.items()}
+def _get_feature_map(counts: pd.DataFrame) -> dict:
+    """Maps every annotation value to the list of contigs it was found in."""
+    # every contig-annotation value pair occurs only once per table and contig
+    # IDs are unique across tables, so the contig lists contain no duplicates
+    return counts.groupby("annotation_value")["contig_id"].agg(list).to_dict()
+
+
+def _get_contig_counts(counts: pd.DataFrame) -> biom.Table:
+    """
+    Builds a sparse contig x annotation value table from long-format counts.
+    """
+    # biom tables are oriented as observations x samples - here, annotation
+    # values are the observations and contigs are the samples
+    #
+    # pd.factorize gives every unique ID an integer code (0, 1, ..., n-1)
+    # which becomes its row (annotation value) or column (contig) position in
+    # the matrix; the unique IDs are returned in the order of those positions
+    # (sorted alphabetically), so they can be used directly as biom table IDs
+    annotation_idx, annotation_ids = pd.factorize(counts["annotation_value"], sort=True)
+    contig_idx, contig_ids = pd.factorize(counts["contig_id"], sort=True)
+
+    # build the matrix in the coordinate (COO) format, i.e., from
+    # (count, (row, column)) triplets, one per non-zero cell, and convert it
+    # to the compressed sparse row (CSR) format, which biom uses internally
+    matrix = sp.coo_matrix(
+        (counts["count"].to_numpy(dtype=float), (annotation_idx, contig_idx)),
+        shape=(len(annotation_ids), len(contig_ids)),
+    ).tocsr()
+
+    return biom.Table(matrix, observation_ids=annotation_ids, sample_ids=contig_ids)
 
 
 def extract_annotations(
@@ -215,35 +340,28 @@ def extract_annotations(
     annotation: str,
     max_evalue: float = 1.0,
     min_score: float = 0.0,
-) -> (pd.DataFrame, dict, pd.DataFrame):
+) -> (pd.DataFrame, dict, biom.Table):
     extract_method = extraction_methods.get(annotation)
     if not extract_method:
         raise NotImplementedError(f"Annotation '{annotation}' not supported.")
     else:
         col, func = extract_method
 
-    annotations, feature_maps, contig_counts = [], [], []
+    # counts from all the tables are collected in a single long-format table
+    # (one row per genome, contig and annotation value), holding only non-zero
+    # counts - all three outputs are then derived from it
+    genome_ids, counts = [], []
     for _id, fp in ortholog_annotations.annotation_dict().items():
-        annot_df = pd.read_csv(
-            fp, sep="\t", skiprows=4, index_col=0
-        )  # skip the first 4 rows as they contain comments
-        # strip trailing comment rows (footer) only if present
-        if annot_df.index[-3:].astype(str).str.startswith("##").all():
-            annot_df = annot_df.iloc[:-3, :]
-        annot_df = _filter(annot_df, max_evalue, min_score)
+        table_counts = _count_annotations(fp, col, func, max_evalue, min_score)
+        table_counts["genome_id"] = _id
+        genome_ids.append(_id)
+        counts.append(table_counts)
+    counts = pd.concat(counts, ignore_index=True)
 
-        # get feature map, annotation counts, and contig annotation counts
-        feature_map, annot_df, contig_annot_counts = _extract_generic(
-            annot_df, col, func
-        )
-        annot_df.name = _id
+    _check_unique_contigs(counts)
 
-        feature_maps.append(feature_map)
-        annotations.append(annot_df)
-        contig_counts.append(contig_annot_counts)
-
-    result = pd.concat(annotations, axis=1).fillna(0).T
-    result.index.name = "id"
-    merged_maps = _merge_maps(feature_maps)
-    contig_result = pd.concat(contig_counts, axis=0).fillna(0)
-    return result, dict(merged_maps), contig_result
+    return (
+        _get_genome_counts(counts, genome_ids),
+        _get_feature_map(counts),
+        _get_contig_counts(counts),
+    )

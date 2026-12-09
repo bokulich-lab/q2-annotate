@@ -6,11 +6,13 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 import filecmp
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import biom
 import pandas as pd
 import pandas.testing as pdt
 import qiime2
+import scipy.sparse as sp
 from qiime2.plugin import Properties
 from qiime2.plugin.testing import TestPluginBase
 
@@ -19,10 +21,17 @@ from q2_annotate.eggnog.annotation import (
     _filter,
     extraction_methods,
     _extract_generic,
-    _merge_maps,
+    _read_annotations,
+    _count_annotations,
+    _check_unique_contigs,
+    _get_genome_counts,
+    _get_feature_map,
+    _get_contig_counts,
     map_eggnog,
 )
 
+from q2_types.feature_map import FeatureMap, FunctionToContigs
+from q2_types.feature_table import FeatureTable, Frequency
 from q2_types.genome_data import (
     GenomeData,
     NOG,
@@ -157,11 +166,11 @@ class TestAnnotationExtraction(TestPluginBase):
         self.annotations = OrthologAnnotationDirFmt(
             self.get_data_path("annotations/"), mode="r"
         )
+        self.annotation_fp = self.get_data_path(
+            "annotations/1e9ffc02-0847-4f2c-b1e2-3965a4a78b15.emapper.annotations"
+        )
         self.annotation_df = pd.read_csv(
-            self.get_data_path(
-                "annotations/1e9ffc02-0847-4f2c-b1e2-3965a4a78b15."
-                "emapper.annotations"
-            ),
+            self.annotation_fp,
             sep="\t",
             skiprows=4,
             index_col=0,
@@ -175,17 +184,36 @@ class TestAnnotationExtraction(TestPluginBase):
             index=["s1", "s2", "s3", "s4"],
         )
 
+    @staticmethod
+    def _to_long(counts: dict) -> pd.DataFrame:
+        """Converts {contig: {annotation: count}} to long-format counts."""
+        return pd.DataFrame(
+            [
+                (contig_id, annotation_value, count)
+                for contig_id, contig_counts in counts.items()
+                for annotation_value, count in contig_counts.items()
+            ],
+            columns=["contig_id", "annotation_value", "count"],
+        ).astype({"contig_id": object, "annotation_value": object, "count": int})
+
+    def assertCountsEqual(self, obs: pd.DataFrame, exp: pd.DataFrame):
+        """Compares long-format counts, ignoring the order of the rows."""
+        sort_by = ["contig_id", "annotation_value"]
+        pd.testing.assert_frame_equal(
+            obs.sort_values(sort_by).reset_index(drop=True),
+            exp.sort_values(sort_by).reset_index(drop=True),
+        )
+
     def test_extract_annotations(self):
         obs_ft, obs_map, obs_ct = extract_annotations(
             ortholog_annotations=self.annotations, annotation="cog"
         )
         exp_ft = pd.DataFrame(
             data={
-                "L": [2, 0, 9, 3],
-                "F": [1, 2, 0, 5],
                 "A": [1, 0, 7, 0],
+                "F": [1, 2, 0, 5],
+                "L": [2, 0, 9, 3],
             },
-            dtype="float",
             index=pd.Index(
                 [
                     "1e9ffc02-0847-4f2c-b1e2-3965a4a78b15",
@@ -210,9 +238,15 @@ class TestAnnotationExtraction(TestPluginBase):
             "F": ["k141_150804", "k141_150806", "k141_150810"],
             "A": ["k141_150804", "k141_150808", "k141_150809"],
         }
+        self.assertEqual(obs_map.keys(), exp_map.keys())
         for k, v in obs_map.items():
             self.assertListEqual(sorted(v), sorted(exp_map[k]))
 
+        # the per-contig table is sparse and has contigs as samples
+        # and annotation values as observations (features)
+        self.assertIsInstance(obs_ct, biom.Table)
+        self.assertTrue(sp.issparse(obs_ct.matrix_data))
+        self.assertEqual(obs_ct.nnz, 11)
         exp_ct = pd.DataFrame(
             data={
                 "A": [1, 0, 0, 6, 1, 0],
@@ -220,20 +254,40 @@ class TestAnnotationExtraction(TestPluginBase):
                 "L": [1, 1, 0, 6, 3, 3],
             },
             dtype="float",
-            index=pd.Index(
-                [
-                    "k141_150804",
-                    "k141_150805",
-                    "k141_150806",
-                    "k141_150808",
-                    "k141_150809",
-                    "k141_150810",
-                ],
-                name="contig_id",
-            ),
+            index=[
+                "k141_150804",
+                "k141_150805",
+                "k141_150806",
+                "k141_150808",
+                "k141_150809",
+                "k141_150810",
+            ],
         )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        pd.testing.assert_frame_equal(obs_ct.to_dataframe(dense=True).T, exp_ct)
+
+    def test_extract_annotations_action(self):
+        annotations = qiime2.Artifact.import_data(
+            "GenomeData[NOG]", self.get_data_path("annotations/")
+        )
+        action = self.plugin.methods["extract_annotations"]
+        obs_ft, obs_map, obs_ct = action(annotations, "kegg_ko")
+
+        self.assertEqual(obs_ft.type, FeatureTable[Frequency])
+        self.assertEqual(obs_map.type, FeatureMap[FunctionToContigs])
+        self.assertEqual(obs_ct.type, FeatureTable[Frequency])
+
+        # the sparse table should survive the round trip through the artifact
+        exp_ft, exp_map, exp_ct = extract_annotations(self.annotations, "kegg_ko")
+        pd.testing.assert_frame_equal(
+            obs_ft.view(pd.DataFrame),
+            exp_ft.astype(float),
+            check_names=False,
+        )
+        self.assertDictEqual(obs_map.view(dict), exp_map)
+        pd.testing.assert_frame_equal(
+            obs_ct.view(biom.Table).to_dataframe(dense=True),
+            exp_ct.to_dataframe(dense=True),
+        )
 
     def test_extract_annotations_not_implemented(self):
         with self.assertRaisesRegex(
@@ -243,264 +297,195 @@ class TestAnnotationExtraction(TestPluginBase):
                 ortholog_annotations=self.annotations, annotation="hello"
             )
 
-    def test_extract_generic(self):
-        obs_map, obs_ft, obs_ct = _extract_generic(
-            self.annotation_df, "EC", lambda x: pd.Series(x.split("."))
+    def test_extract_annotations_no_values(self):
+        annotations = OrthologAnnotationDirFmt(
+            self.get_data_path("contig-annotations/"), mode="r"
+        )
+        # none of the genes in these tables have an EC number assigned
+        obs_ft, obs_map, obs_ct = extract_annotations(
+            ortholog_annotations=annotations, annotation="ec"
         )
 
-        exp_ft = pd.Series(
-            [3, 3, 2, 2, 2],
-            pd.Index(["6", "3", "5", "4", "12"], name="annotation_value"),
-            name="count",
-        )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
+        # genomes without any annotation values are kept as rows of zeros
+        self.assertListEqual(obs_ft.index.tolist(), ["c2_e4", "c2_e5"])
+        self.assertTupleEqual(obs_ft.shape, (2, 0))
+        self.assertDictEqual(obs_map, {})
+        self.assertTupleEqual(obs_ct.shape, (0, 0))
 
-        exp_map = {
-            "12": ["k141_150804", "k141_150805"],
-            "3": ["k141_150804", "k141_150805"],
-            "4": ["k141_150804", "k141_150805"],
-            "5": ["k141_150804"],
-            "6": ["k141_150804", "k141_150805"],
+    def test_extract_annotations_filter_empty(self):
+        with self.assertRaisesRegex(ValueError, " resulted in an empty table"):
+            extract_annotations(
+                ortholog_annotations=self.annotations,
+                annotation="cog",
+                min_score=10000.0,
+            )
+
+    def test_extract_annotations_duplicated_contigs(self):
+        annotations = MagicMock()
+        annotations.annotation_dict.return_value = {
+            "genome1": self.annotation_fp,
+            "genome2": self.annotation_fp,
         }
-        self.assertDictEqual(obs_map, exp_map)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"2 contig ID\(s\) were found in more than one table, "
+            r"e.g.: k141_150804, k141_150805.",
+        ):
+            extract_annotations(ortholog_annotations=annotations, annotation="cog")
 
-        exp_ct = pd.DataFrame(
-            data={"12": [1, 1], "3": [2, 1], "4": [1, 1], "5": [2, 0], "6": [2, 1]},
-            index=pd.Index(["k141_150804", "k141_150805"], name="contig_id"),
+    def test_read_annotations(self):
+        obs = pd.concat(_read_annotations(self.annotation_fp, "EC", 1.0, 0.0))
+
+        # only the required columns are read and the footer is removed
+        exp = self.annotation_df[["evalue", "score", "EC"]]
+        pd.testing.assert_frame_equal(obs, exp)
+
+    def test_read_annotations_in_chunks(self):
+        with patch("q2_annotate.eggnog.annotation.CHUNK_SIZE", 3):
+            obs = list(_read_annotations(self.annotation_fp, "EC", 1.0, 0.0))
+
+        # 4 genes + 3 footer rows are read in chunks of 3 rows
+        self.assertListEqual([len(chunk) for chunk in obs], [3, 1, 0])
+        exp = self.annotation_df[["evalue", "score", "EC"]]
+        pd.testing.assert_frame_equal(pd.concat(obs), exp)
+
+    def test_read_annotations_filter(self):
+        obs = pd.concat(_read_annotations(self.annotation_fp, "EC", 0.005, 1800.0))
+        self.assertListEqual(obs.index.tolist(), ["k141_150804_2"])
+
+    def test_read_annotations_filter_empty(self):
+        with self.assertRaisesRegex(ValueError, " resulted in an empty table"):
+            list(_read_annotations(self.annotation_fp, "EC", 0.1, 5000.0))
+
+    def test_count_annotations(self):
+        col, func = extraction_methods["brite"]
+        exp = self._to_long(
+            {
+                "k141_150804": {
+                    "ko00000": 3,
+                    "ko00001": 1,
+                    "ko00002": 1,
+                    "ko01000": 3,
+                    "ko02048": 1,
+                    "ko03032": 1,
+                    "ko03036": 1,
+                    "ko03400": 1,
+                },
+                "k141_150805": {"ko00000": 1, "ko01000": 1, "ko03400": 1},
+            }
         )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
 
-    def test_extract_generic_set(self):
-        with self.assertRaisesRegex(NotImplementedError, "Unexpected return type"):
-            _extract_generic(self.annotation_df, "EC", lambda x: set(x.split(".")))
+        obs = _count_annotations(self.annotation_fp, col, func, 1.0, 0.0)
+        self.assertCountsEqual(obs, exp)
+
+        # genes of k141_150804 are split across chunks - their counts
+        # need to be added up
+        with patch("q2_annotate.eggnog.annotation.CHUNK_SIZE", 1):
+            obs = _count_annotations(self.annotation_fp, col, func, 1.0, 0.0)
+        self.assertCountsEqual(obs, exp)
+
+    def test_extract_generic(self):
+        obs = _extract_generic(
+            self.annotation_df, "EC", lambda x: x.str.split(".").explode()
+        )
+        exp = self._to_long(
+            {
+                "k141_150804": {"12": 1, "3": 2, "4": 1, "5": 2, "6": 2},
+                "k141_150805": {"12": 1, "3": 1, "4": 1, "6": 1},
+            }
+        )
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_cog(self):
         col, func = extraction_methods["cog"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [2, 1, 1], pd.Index(["L", "F", "A"], name="annotation_value"), name="count"
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {"k141_150804": {"A": 1, "F": 1, "L": 1}, "k141_150805": {"L": 1}}
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
+        self.assertCountsEqual(obs, exp)
 
-        exp_map = {
-            "L": ["k141_150804", "k141_150805"],
-            "F": ["k141_150804"],
-            "A": ["k141_150804"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={"A": [1, 0], "F": [1, 0], "L": [1, 1]},
-            index=pd.Index(["k141_150804", "k141_150805"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+    def test_extract_cog_multiple_categories(self):
+        _, func = extraction_methods["cog"]
+        obs = func(pd.Series(["KT", "S"], index=["c1_1", "c2_1"]))
+        exp = pd.Series(["K", "T", "S"], index=["c1_1", "c1_1", "c2_1"], dtype=object)
+        pd.testing.assert_series_equal(obs, exp)
 
     def test_extract_kegg_ko(self):
         col, func = extraction_methods["kegg_ko"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [1, 1, 1, 1],
-            pd.Index(["K01955", "K02621", "K16898", "K03722"], name="annotation_value"),
-            name="count",
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {
+                "k141_150804": {"K01955": 1, "K02621": 1, "K16898": 1},
+                "k141_150805": {"K03722": 1},
+            }
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {
-            "K01955": ["k141_150804"],
-            "K02621": ["k141_150804"],
-            "K16898": ["k141_150804"],
-            "K03722": ["k141_150805"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={
-                "K01955": [1, 0],
-                "K02621": [1, 0],
-                "K03722": [0, 1],
-                "K16898": [1, 0],
-            },
-            index=pd.Index(["k141_150804", "k141_150805"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_kegg_pathway(self):
         col, func = extraction_methods["kegg_pathway"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [1, 1, 1],
-            pd.Index(["map00240", "map00250", "map01100"], name="annotation_value"),
-            name="count",
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {"k141_150804": {"map00240": 1, "map00250": 1, "map01100": 1}}
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {
-            "map00240": ["k141_150804"],
-            "map00250": ["k141_150804"],
-            "map01100": ["k141_150804"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={"map00240": 1, "map00250": 1, "map01100": 1},
-            index=pd.Index(["k141_150804"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_kegg_module(self):
         col, func = extraction_methods["kegg_module"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [1], pd.Index(["M00051"], name="annotation_value"), name="count"
-        )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {"M00051": ["k141_150804"]}
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={"M00051": 1}, index=pd.Index(["k141_150804"], name="contig_id")
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long({"k141_150804": {"M00051": 1}})
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_kegg_reaction(self):
         col, func = extraction_methods["kegg_reaction"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [1, 1, 1, 1, 1],
-            pd.Index(
-                pd.Index(
-                    ["R00256", "R00575", "R01395", "R10948", "R10949"],
-                    name="annotation_value",
-                )
-            ),
-            name="count",
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {
+                "k141_150804": {
+                    "R00256": 1,
+                    "R00575": 1,
+                    "R01395": 1,
+                    "R10948": 1,
+                    "R10949": 1,
+                }
+            }
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {
-            "R00256": ["k141_150804"],
-            "R00575": ["k141_150804"],
-            "R01395": ["k141_150804"],
-            "R10948": ["k141_150804"],
-            "R10949": ["k141_150804"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={"R00256": 1, "R00575": 1, "R01395": 1, "R10948": 1, "R10949": 1},
-            index=pd.Index(["k141_150804"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_brite(self):
         col, func = extraction_methods["brite"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [4, 4, 2, 1, 1, 1, 1, 1],
-            pd.Index(
-                [
-                    "ko00000",
-                    "ko01000",
-                    "ko03400",
-                    "ko00001",
-                    "ko00002",
-                    "ko02048",
-                    "ko03032",
-                    "ko03036",
-                ],
-                name="annotation_value",
-            ),
-            name="count",
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {
+                "k141_150804": {
+                    "ko00000": 3,
+                    "ko00001": 1,
+                    "ko00002": 1,
+                    "ko01000": 3,
+                    "ko02048": 1,
+                    "ko03032": 1,
+                    "ko03036": 1,
+                    "ko03400": 1,
+                },
+                "k141_150805": {"ko00000": 1, "ko01000": 1, "ko03400": 1},
+            }
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {
-            "ko00000": ["k141_150804", "k141_150805"],
-            "ko01000": ["k141_150804", "k141_150805"],
-            "ko03400": ["k141_150804", "k141_150805"],
-            "ko00001": ["k141_150804"],
-            "ko00002": ["k141_150804"],
-            "ko02048": ["k141_150804"],
-            "ko03032": ["k141_150804"],
-            "ko03036": ["k141_150804"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={
-                "ko00000": [3, 1],
-                "ko00001": [1, 0],
-                "ko00002": [1, 0],
-                "ko01000": [3, 1],
-                "ko02048": [1, 0],
-                "ko03032": [1, 0],
-                "ko03036": [1, 0],
-                "ko03400": [1, 1],
-            },
-            index=pd.Index(["k141_150804", "k141_150805"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        self.assertCountsEqual(obs, exp)
 
     def test_extract_caz(self):
         col, func = extraction_methods["caz"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(name="count")
-        pd.testing.assert_series_equal(
-            obs_ft, exp_ft, check_index=False, check_dtype=False
-        )
-
-        exp_map = {}
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame()
-        exp_ct.columns.name = "annotation_value"
-        exp_ct.index.name = "contig_id"
-        pd.testing.assert_frame_equal(
-            obs_ct,
-            exp_ct,
-            check_index_type=False,
-            check_column_type=False,
-            check_dtype=False,
-        )
+        obs = _extract_generic(self.annotation_df, col, func)
+        self.assertCountsEqual(obs, self._to_long({}))
 
     def test_extract_ec(self):
         col, func = extraction_methods["ec"]
-        obs_map, obs_ft, obs_ct = _extract_generic(self.annotation_df, col, func)
-
-        exp_ft = pd.Series(
-            [2, 1],
-            pd.Index(["3.6.4.12", "6.3.5.5"], name="annotation_value"),
-            name="count",
+        obs = _extract_generic(self.annotation_df, col, func)
+        exp = self._to_long(
+            {
+                "k141_150804": {"3.6.4.12": 1, "6.3.5.5": 1},
+                "k141_150805": {"3.6.4.12": 1},
+            }
         )
-        pd.testing.assert_series_equal(obs_ft, exp_ft)
-
-        exp_map = {
-            "3.6.4.12": ["k141_150804", "k141_150805"],
-            "6.3.5.5": ["k141_150804"],
-        }
-        self.assertDictEqual(obs_map, exp_map)
-
-        exp_ct = pd.DataFrame(
-            data={"3.6.4.12": [1, 1], "6.3.5.5": [1, 0]},
-            index=pd.Index(["k141_150804", "k141_150805"], name="contig_id"),
-        )
-        exp_ct.columns.name = "annotation_value"
-        pd.testing.assert_frame_equal(obs_ct, exp_ct)
+        self.assertCountsEqual(obs, exp)
 
     def test_filter(self):
         obs = _filter(self.df, 0.2, 300.0)
@@ -510,22 +495,77 @@ class TestAnnotationExtraction(TestPluginBase):
         )
         pd.testing.assert_frame_equal(obs, exp)
 
-    def test_filter_empty(self):
-        with self.assertRaisesRegex(ValueError, " resulted in an empty table"):
-            _filter(self.df, 0.1, 500.0)
+    def test_check_unique_contigs(self):
+        counts = pd.DataFrame(
+            {
+                "contig_id": ["c1", "c1", "c2"],
+                "annotation_value": ["A", "B", "A"],
+                "count": [1, 2, 1],
+                "genome_id": ["g1", "g1", "g2"],
+            }
+        )
+        # the same contig can have many annotation values within one table
+        _check_unique_contigs(counts)
 
-    def test_merge_maps_empty(self):
-        self.assertDictEqual(_merge_maps([]), {})
+        counts.loc[2, "contig_id"] = "c1"
+        with self.assertRaisesRegex(ValueError, r"1 contig ID\(s\) .* e.g.: c1."):
+            _check_unique_contigs(counts)
 
-    def test_merge_maps_combines(self):
-        maps = [{"A": [1, 2], "B": ["x"]}, {"A": [3], "C": ["y", "z"]}]
-        obs = _merge_maps(maps)
-        exp = {"A": [1, 2, 3], "B": ["x"], "C": ["y", "z"]}
-        for k, v in exp.items():
-            self.assertListEqual(sorted(obs[k]), sorted(v))
+    def test_get_genome_counts(self):
+        counts = pd.DataFrame(
+            {
+                "contig_id": ["c1", "c1", "c2", "c3"],
+                "annotation_value": ["A", "B", "A", "C"],
+                "count": [1, 2, 1, 4],
+                "genome_id": ["g1", "g1", "g1", "g2"],
+            }
+        )
+        obs = _get_genome_counts(counts, ["g1", "g2", "g3"])
 
-    def test_merge_maps_deduplicates_values(self):
-        maps = [{"A": ["c1", "c2"]}, {"A": ["c2", "c3"]}]
-        obs = _merge_maps(maps)
-        exp = {"A": ["c1", "c2", "c3"]}
-        self.assertListEqual(sorted(obs["A"]), sorted(exp["A"]))
+        exp = pd.DataFrame(
+            {"A": [2, 0, 0], "B": [2, 0, 0], "C": [0, 4, 0]},
+            index=pd.Index(["g1", "g2", "g3"], name="id"),
+        )
+        exp.columns.name = "annotation_value"
+        pd.testing.assert_frame_equal(obs, exp)
+
+    def test_get_feature_map(self):
+        counts = pd.DataFrame(
+            {
+                "contig_id": ["c1", "c1", "c2", "c3"],
+                "annotation_value": ["A", "B", "A", "C"],
+                "count": [1, 2, 1, 4],
+                "genome_id": ["g1", "g1", "g1", "g2"],
+            }
+        )
+        obs = _get_feature_map(counts)
+        exp = {"A": ["c1", "c2"], "B": ["c1"], "C": ["c3"]}
+        self.assertDictEqual(obs, exp)
+
+    def test_get_contig_counts(self):
+        counts = pd.DataFrame(
+            {
+                "contig_id": ["c2", "c1", "c1", "c3"],
+                "annotation_value": ["A", "B", "A", "C"],
+                "count": [1, 2, 1, 4],
+                "genome_id": ["g1", "g1", "g1", "g2"],
+            }
+        )
+        obs = _get_contig_counts(counts)
+
+        # contigs are samples, annotation values are observations
+        self.assertListEqual(list(obs.ids(axis="sample")), ["c1", "c2", "c3"])
+        self.assertListEqual(list(obs.ids(axis="observation")), ["A", "B", "C"])
+        # only the non-zero counts are stored
+        self.assertTrue(sp.issparse(obs.matrix_data))
+        self.assertEqual(obs.nnz, 4)
+
+        exp = pd.DataFrame(
+            {"c1": [1.0, 2.0, 0.0], "c2": [1.0, 0.0, 0.0], "c3": [0.0, 0.0, 4.0]},
+            index=["A", "B", "C"],
+        )
+        pd.testing.assert_frame_equal(obs.to_dataframe(dense=True), exp)
+
+    def test_get_contig_counts_empty(self):
+        obs = _get_contig_counts(self._to_long({}))
+        self.assertTupleEqual(obs.shape, (0, 0))
