@@ -5,57 +5,6 @@
 
 QIIME 2 plugin for functional annotation and taxonomic classification of shotgun metagenomes.
 
-## Taxonomic functional attribution
-
-`estimate-tfa` returns three outputs: a sparse
-`FeatureTable[Frequency % Properties("tfa")]` artifact named `tfa`, a
-`FeatureData[Taxonomy % Properties("tfa")]` artifact named `gene_taxonomy`,
-and an interactive `visualization`. Optional sample metadata can be supplied
-to group samples in the explorer.
-
-The TFA table retains the original sample IDs as columns. Each row identifies
-one observed taxon and functional feature pair, with readable IDs such as
-`T1|bla_TEM`. Components are URL-escaped to preserve spaces, separator
-characters, and literal percent signs. The gene taxonomy mapping links each
-row to its `Taxon`, `Taxon ID`, and `Gene ID`.
-
-The value for taxon *t*, function *f*, and sample *s* is the sum, over contigs
-assigned to *t*, of the contig's abundance in *s* multiplied by its count of
-*f*. Only pairs with nonzero loads in at least one sample are stored as rows;
-zero sample values remain sparse.
-
-This example uses the same small inputs and values as the action tests. The
-shaded headers show which identifiers belong to each axis. All three
-follow-up actions take both the `tfa` output (as `feature_load`) and the
-`gene_taxonomy` output. The explorer is produced by `estimate-tfa`; the
-follow-up actions can be run later.
-
-![Example input tables, TFA output, and selected tables with rows, columns, and values](tfa-data-flow.svg)
-
-Run `tfa-by-taxon` with a list of taxon IDs to obtain a collection containing
-one function-by-sample table for each selected taxon. Run `tfa-by-function`
-with a list of functional feature IDs to obtain one taxon-by-sample table per
-selected function. These methods create artifacts only for requested IDs and
-report unknown IDs as errors. Every collection member is a sparse
-`FeatureTable[Frequency]`, preserving the abundance-weighted loads. Collection
-keys use the original ID when it is a safe filename.
-Other IDs use URL-safe base64 with an `id_` prefix; very long IDs use a
-`hash_` prefix. The original IDs remain in the gene taxonomy mapping and
-table axes.
-
-Run `tfa-collapse-samples` to make one sparse `FeatureTable[Frequency]`
-with taxon IDs as rows and functional feature IDs as columns. The
-`aggregation` parameter accepts `sum` (the default), `mean`, or `median`.
-All samples count toward the mean and median, including those with zero load.
-`sum` recreates the earlier taxon-by-function values for pairs present in
-`tfa`; functions with no TFA pair cannot be recovered from it. The
-figure shows the summed table for the same example.
-
-The sample-resolved output replaces the older `estimate-tfa` layout, which
-summed abundances across samples and used functional feature IDs as sample IDs.
-Run `estimate-tfa` again from the original inputs to obtain per-sample loads;
-the original layout cannot recover them.
-
 ## Installation
 _q2-annotate_ is available as part of the QIIME 2 moshpit distribution. For installation and usage instructions please consult the official [QIIME 2 documentation](https://docs.qiime2.org).
 
@@ -83,9 +32,6 @@ This QIIME 2 plugin contains actions used to annotate and classify (meta)genomes
 | filter-kraken2-results    | Filter Kraken 2 reports and outputs by metadata and/or abundance                       | - |
 | filter-reads-pangenome    | Remove contaminating human reads.                                                      | [Bowtie 2](https://bowtie-bio.sourceforge.net/bowtie2/index.shtml) |
 | inspect-kraken2-db        | Inspect a Kraken 2 database.                                                           | - |
-| tfa-by-function           | Extract sparse taxon-by-sample tables for selected functions.                          | - |
-| tfa-by-taxon              | Extract sparse function-by-sample tables for selected taxa.                            | - |
-| tfa-collapse-samples      | Collapse TFA samples into a sparse taxon-by-function table.                            | - |
 | kraken2-to-features       | Select downstream features from Kraken 2.                                              | - |
 | kraken2-to-mag-features   | Select downstream MAG features from Kraken 2.                                          | - |
 | map-eggnog                | Annotate orthologs against eggNOG database.                                            | [EggNOG mapper](https://github.com/eggnogdb/eggnog-mapper) |
@@ -93,3 +39,53 @@ This QIIME 2 plugin contains actions used to annotate and classify (meta)genomes
 | predict-genes-prodigal    | Predict gene sequences from MAGs using Prodigal.                                       | [Prodigal](https://github.com/hyattpd/Prodigal) |
 | search-orthologs-diamond  | Run eggNOG search using Diamond aligner.                                               | [EggNOG mapper](https://github.com/eggnogdb/eggnog-mapper) |
 | search-orthologs-hmmer    | Run eggNOG search using HMMER aligner.                                                 | [EggNOG mapper](https://github.com/eggnogdb/eggnog-mapper) |
+| tfa-by-function           | Extract sparse taxon-by-sample tables for selected functions.                          | - |
+| tfa-by-taxon              | Extract sparse function-by-sample tables for selected taxa.                            | - |
+| tfa-collapse-samples      | Collapse TFA samples into a sparse taxon-by-function table.                            | - |
+
+## Taxonomic functional attribution (TFA)
+
+`estimate-tfa` links functional annotations to taxa in each sample. It returns
+three outputs:
+
+- `tfa`: a sparse `FeatureTable[Frequency % Properties("tfa")]` with one row
+  per taxon and functional feature pair, and the original sample IDs as columns.
+- `gene_taxonomy`: a `FeatureData[Taxonomy % Properties("tfa")]` that links
+  each row to its `Taxon`, `Taxon ID`, and `Gene ID`.
+- `visualization`: an interactive explorer. Optional sample metadata can be
+  supplied to group samples in it.
+
+Row IDs join the two parts, as in `T1|bla_TEM`. Both parts are URL-escaped to
+preserve spaces, separator characters, and literal percent signs.
+
+The value for taxon *t*, function *f*, and sample *s* is the sum, over contigs
+assigned to *t*, of the contig's abundance in *s* multiplied by its count of
+*f*. Only pairs with nonzero loads in at least one sample are stored as rows;
+zero sample values remain sparse.
+
+### Follow-up actions
+
+Three methods take the `tfa` output (as `feature_load`) together with
+`gene_taxonomy`. They can be run at any time after `estimate-tfa`.
+
+- `tfa-by-taxon` takes a list of taxon IDs and returns a collection with one
+  function-by-sample table per selected taxon.
+- `tfa-by-function` takes a list of functional feature IDs and returns a
+  collection with one taxon-by-sample table per selected function.
+- `tfa-collapse-samples` returns one taxon-by-function table. The
+  `aggregation` parameter accepts `sum` (the default), `mean`, or `median`.
+  All samples count toward the mean and median, including those with zero
+  load. Functions without a pair in `tfa` do not appear as columns.
+
+Every output is a sparse `FeatureTable[Frequency]` that keeps the
+abundance-weighted loads. `tfa-by-taxon` and `tfa-by-function` create tables
+only for the requested IDs and report unknown IDs as errors.
+
+Collection keys use the original ID when it is a safe filename. Other IDs use
+URL-safe base64 with an `id_` prefix; very long IDs use a `hash_` prefix. The
+original IDs remain in the table axes and in `gene_taxonomy`.
+
+The figure follows the small example from the action tests through each
+action. Shaded headers show which identifiers belong to each axis.
+
+![Example input tables, TFA output, and selected tables with rows, columns, and values](tfa-data-flow.svg)

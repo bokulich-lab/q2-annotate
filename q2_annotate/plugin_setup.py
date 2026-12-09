@@ -1886,7 +1886,8 @@ plugin.methods.register_function(
     name="Collapse TFA samples.",
     description=(
         "Collapse sample values for every taxon/function pair into a sparse "
-        "taxon-by-function table. Sum reproduces the original TFA layout."
+        "taxon-by-function table. Sum gives each pair's total load across "
+        "all samples."
     ),
     citations=[],
 )
