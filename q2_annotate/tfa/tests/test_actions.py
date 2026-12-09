@@ -174,15 +174,21 @@ class TestTFAAction(TestPluginBase):
         follow_up_inputs = dict(
             feature_load=result.tfa, gene_taxonomy=result.gene_taxonomy
         )
-        by_taxon = self.plugin.methods["tfa_by_taxon"](
-            **follow_up_inputs, taxon_ids=["T1"]
-        ).tables["T1"].view(biom.Table)
+        by_taxon = (
+            self.plugin.methods["tfa_by_taxon"](**follow_up_inputs, taxon_ids=["T1"])
+            .tables["T1"]
+            .view(biom.Table)
+        )
         np.testing.assert_array_equal(
             by_taxon.matrix_data.toarray(), [[1.25, 0.75], [0.25, 0.75]]
         )
-        by_function = self.plugin.methods["tfa_by_function"](
-            **follow_up_inputs, function_ids=["gene B"]
-        ).tables[_collection_key("gene B")].view(biom.Table)
+        by_function = (
+            self.plugin.methods["tfa_by_function"](
+                **follow_up_inputs, function_ids=["gene B"]
+            )
+            .tables[_collection_key("gene B")]
+            .view(biom.Table)
+        )
         np.testing.assert_array_equal(
             by_function.matrix_data.toarray(), [[0.25, 0.75], [0, 3]]
         )
